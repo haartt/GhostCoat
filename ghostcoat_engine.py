@@ -1,0 +1,421 @@
+"""GhostCoat engine: bakes a PNG logo into a Ghostty custom shader.
+
+The shader draws a vertical gradient background with a faint pixelated logo
+and keeps the terminal text on top. Ghostty shaders cannot load image files,
+so the logo is embedded as a packed `const uint LOGO_BITS[]` array. No GUI code here:
+the Qt app (ghostcoat_qt.py) and the Tk app (ghostty_shader_gui.py) share it.
+
+Requires: Pillow, numpy.
+"""
+
+import json
+import math
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+SETTINGS_PATH = Path(__file__).with_name("ghostty_shader_gui.json")
+# Ghostty reads ~/.config/ghostty on both macOS and Linux.
+DEFAULT_OUTPUT = Path.home() / ".config/ghostty/shaders/ghostcoat.glsl"
+
+LOGO_COLOR = (0.85, 0.9, 1.0)
+PREVIEW_W, PREVIEW_H = 560, 350  # 16:10
+GLITCH_TIME = 0.3  # seconds a broken pixel stays off
+LIT_THRESHOLD = 0.1  # cells above this coverage can glitch
+LOGO_LEVELS = 15  # coverage is stored in 4 bits (0..15), 8 cells per uint
+GLITCH_PICK_TRIES = 24  # random cells tried to find a lit one to switch off
+# Reaction envelopes ("lag"): the shader only knows the time since the last event,
+# so each reaction is a small instant step (low attack), a flat hold so steady
+# typing does not pulse, then a long smooth release.
+# Typing erosion: every cursor change (typing, pasting) hides `erode_amount` of
+# the logo pixels. Each pixel has a fixed random rank, and each change re-rolls
+# the rank of an `erode_move` share of them, so the hidden set shifts a little
+# with every key while the amount stays steady. The shader has no memory between
+# frames (it only knows the time of the last change), so pixels hide at once:
+# a fade-in would restart, and flash the whole logo, on every key. After the last
+# change the pixels stay hidden for ERODE_HOLD, then come back one by one.
+ERODE_HOLD = 1.5  # seconds the eroded logo stays after the last change
+ERODE_RELEASE = 5.0  # seconds for all pixels to come back
+ERODE_SOFT = 0.15  # how much the pixels' return overlaps (0 = one after another)
+FOCUS_DIP = 0.45  # how much the logo dims on a flicker (0..1)
+FOCUS_HOLD = 0.1
+FOCUS_RELEASE = 1.2
+FOCUS_RATE = 8.0  # flickers per second
+GLOW_BOOST = 0.6  # extra opacity while typing (0.6 = up to 1.6x)
+GLOW_HOLD = 0.4
+GLOW_RELEASE = 3.5
+
+DEFAULTS = {
+    "png_path": "",
+    "grid": 32,
+    "opacity": 0.15,
+    "size": 0.5,
+    "boost": 1.6,
+    "offset_x": 0.0,  # logo center offset, fraction of window width (+ = right)
+    "offset_y": 0.0,  # logo center offset, fraction of window height (+ = up)
+    "bottom": "#061430",
+    "top": "#1d4f9a",
+    "glitch": True,  # broken-display effect: random logo pixels blink off
+    "glitch_every": 3.0,  # seconds per glitch cycle (each slot)
+    "glitch_max": 2,  # max broken pixels at the same time (one per slot)
+    "react_type_glitch": True,  # typing erodes the logo, pixel by pixel
+    "erode_amount": 0.7,  # share of the logo hidden while typing
+    "erode_move": 0.5,  # share of pixels re-rolled on each key (movement)
+    "react_focus": True,  # click/focus window: logo flickers
+    "react_type_glow": True,  # typing: logo brightens, then fades
+    "flip_y": True,  # Ghostty on macOS: fragCoord origin is top-left
+    "output": str(DEFAULT_OUTPUT),
+}
+
+
+# ---------------------------------------------------------------- settings
+
+def load_settings():
+    settings = dict(DEFAULTS)
+    try:
+        stored = json.loads(SETTINGS_PATH.read_text())
+        settings.update({k: v for k, v in stored.items() if k in DEFAULTS})
+    except (OSError, ValueError):
+        pass
+    return settings
+
+
+def save_settings(settings):
+    try:
+        SETTINGS_PATH.write_text(json.dumps(settings, indent=2))
+    except OSError:
+        pass  # Remembering settings is a convenience; never block on it.
+
+
+# ---------------------------------------------------------------- logo / shader
+
+def hex_to_rgb01(hex_color):
+    h = hex_color.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+def logo_grid(png_path, n, boost):
+    """Alpha coverage of the PNG as an n x n array in 0..1 (row 0 = top)."""
+    alpha = Image.open(png_path).convert("RGBA").getchannel("A")
+    bbox = alpha.getbbox()
+    if bbox is None:
+        raise ValueError("The PNG is fully transparent.")
+    alpha = alpha.crop(bbox)
+    side = max(alpha.size)
+    square = Image.new("L", (side, side), 0)
+    square.paste(alpha, ((side - alpha.width) // 2, (side - alpha.height) // 2))
+    square = square.resize((n, n), Image.BOX)
+    grid = np.clip(np.asarray(square, dtype=np.float32) / 255.0 * boost, 0.0, 1.0)
+    return np.round(grid * LOGO_LEVELS) / LOGO_LEVELS  # what the shader can store
+
+
+def pack_logo(grid):
+    """Coverage as uints holding 8 cells of 4 bits each (cell i in bits 4*(i%8)).
+    Few array elements keep shader compiles fast: GPU drivers slow down sharply
+    with long constant arrays (64x64 floats took over 5 s on macOS)."""
+    q = np.round(grid.ravel() * LOGO_LEVELS).astype(np.uint64)
+    q = np.concatenate([q, np.zeros((-len(q)) % 8, np.uint64)]).reshape(-1, 8)
+    return (q << (np.arange(8, dtype=np.uint64) * 4)).sum(axis=1).astype(np.uint32)
+
+
+def lit_cells(grid):
+    """Flat indices (row-major, row 0 = top) of visible logo cells."""
+    return np.flatnonzero(grid > LIT_THRESHOLD)
+
+
+def glitch_hash(k, s):
+    """Same pseudo-random hash as glitchHash() in the shader."""
+    return (math.sin(k * 12.9898 + s * 78.233) * 43758.5453) % 1.0
+
+
+def pick_lit(flat, k, s):
+    """A random lit cell for glitch slot `s` in cycle `k`, or -1. Mirrors pickLit()."""
+    for i in range(GLITCH_PICK_TRIES):
+        c = min(int(glitch_hash(k, s + 100.0 + i * 13.0) * len(flat)), len(flat) - 1)
+        if flat[c] > LIT_THRESHOLD:
+            return c
+    return -1
+
+
+def dead_cells(grid, every, slots, t):
+    """Logo cells switched off at time t. Mirrors isDead() in the shader."""
+    dead = set()
+    flat = grid.ravel()
+    if not (flat > LIT_THRESHOLD).any():
+        return dead
+    for s in range(slots):
+        phase = t / every + s / slots
+        k = math.floor(phase)
+        local = (phase - k) * every
+        start = glitch_hash(k, s) * (every - GLITCH_TIME)
+        if start <= local < start + GLITCH_TIME:
+            c = pick_lit(flat, k, s)
+            if c >= 0:
+                dead.add(c)
+    return dead
+
+
+def smoothstep(e0, e1, x):
+    t = min(max((x - e0) / (e1 - e0), 0.0), 1.0)
+    return t * t * (3 - 2 * t)
+
+
+def release(age, hold, rel):
+    """1 for `hold` seconds after an event, then a smooth fade to 0 over `rel`.
+    Mirrors release() in the shader."""
+    return 1.0 - smoothstep(hold, hold + rel, age)
+
+
+def cell_hash(seed):
+    """glitchHash(idx, seed) for every cell index, as an array."""
+    return lambda size: (np.sin(np.arange(size) * 12.9898 + seed * 78.233) * 43758.5453) % 1.0
+
+
+def erode_seed(change_time):
+    """Seed of the hidden-pixel set; mod keeps sin() precise. Mirrors the shader."""
+    return change_time % 1000.0
+
+
+def erode_gone(size, amount, move, seed, age):
+    """How much each cell is hidden (0..1), `age` seconds after a cursor change.
+    Mirrors erodeGone() in the shader."""
+    rank = np.where(cell_hash(seed + 31.0)(size) < move, cell_hash(seed)(size), cell_hash(300.0)(size))
+    u = rank / max(amount, 1e-6)  # the pixel's place in the return order
+    stay = np.clip((release(age, ERODE_HOLD, ERODE_RELEASE) - u * (1 - ERODE_SOFT)) / ERODE_SOFT, 0.0, 1.0)
+    return np.where(rank < amount, stay, 0.0)
+
+
+def effective_grid(grid, s, t, type_age, focus_age, change_time=-100.0):
+    """Logo coverage after all effects at time t. Mirrors cellFactor() + isDead()
+    in the shader. type_age / focus_age: seconds since last keystroke / focus;
+    change_time: the last change's time (iTimeCursorChange)."""
+    g = grid.copy()
+    if s["glitch"]:
+        g.flat[list(dead_cells(grid, s["glitch_every"], s["glitch_max"], t))] = 0.0
+    if s["react_type_glitch"]:
+        if type_age < ERODE_HOLD + ERODE_RELEASE:
+            gone = erode_gone(g.size, s["erode_amount"], s["erode_move"],
+                              erode_seed(change_time), type_age)
+            g *= 1.0 - gone.reshape(g.shape)
+    if s["react_focus"]:
+        k = release(focus_age, FOCUS_HOLD, FOCUS_RELEASE)
+        if k > 0 and glitch_hash(math.floor(t * FOCUS_RATE), 7.0) < 0.5:
+            g *= 1.0 - FOCUS_DIP * k
+    if s["react_type_glow"]:
+        g *= 1.0 + GLOW_BOOST * release(type_age, GLOW_HOLD, GLOW_RELEASE)
+    return g
+
+
+def vec3(rgb):
+    return "vec3({:.4f}, {:.4f}, {:.4f})".format(*rgb)
+
+
+def build_shader(grid, s):
+    n = grid.shape[0]
+    words = pack_logo(grid)
+    rows = ",\n".join("    " + ", ".join(f"0x{w:08x}u" for w in words[i:i + 8])
+                       for i in range(0, len(words), 8))
+    glitch = bool(s["glitch"]) and len(lit_cells(grid)) > 0
+    return f"""// Generated by GhostCoat (ghostcoat_engine.py)
+// Blue gradient background with a faint pixelated logo.
+
+const int N = {n};
+const float LOGO_OPACITY = {s["opacity"]:.3f};
+const float LOGO_SIZE = {s["size"]:.3f};   // fraction of window height
+const vec2 LOGO_OFFSET = vec2({s["offset_x"]:.3f}, {s["offset_y"]:.3f});  // fraction of window, +y = up
+const bool FLIP_Y = {"true" if s["flip_y"] else "false"};    // true if fragCoord origin is top-left
+const vec3 BOTTOM_COLOR = {vec3(hex_to_rgb01(s["bottom"]))};
+const vec3 TOP_COLOR = {vec3(hex_to_rgb01(s["top"]))};
+const vec3 LOGO_COLOR = {vec3(LOGO_COLOR)};
+
+// Logo coverage, 4 bits per cell, 8 cells per uint (cell i in bits 4*(i%8)).
+const uint LOGO_BITS[{len(words)}] = uint[{len(words)}](
+{rows}
+);
+
+float logoAt(int idx) {{
+    uint word = LOGO_BITS[idx >> 3];
+    return float((word >> uint((idx & 7) * 4)) & 15u) / {float(LOGO_LEVELS):.1f};
+}}
+
+// Broken-display effect: lit logo pixels blink off at random moments.
+const bool GLITCH = {"true" if glitch else "false"};
+const float GLITCH_EVERY = {max(s["glitch_every"], GLITCH_TIME + 0.1):.2f};  // seconds per cycle, per slot
+const float GLITCH_TIME = {GLITCH_TIME:.2f};   // seconds a pixel stays off
+const int GLITCH_SLOTS = {int(s["glitch_max"])};  // max pixels off at the same time
+const float LIT_THRESHOLD = {LIT_THRESHOLD:.2f};  // cells above this coverage can glitch
+const int PICK_TRIES = {GLITCH_PICK_TRIES};
+
+float glitchHash(float k, float s) {{
+    return fract(sin(k * 12.9898 + s * 78.233) * 43758.5453);
+}}
+
+// A random lit cell for slot fs in cycle k (tries random cells), or -1.
+int pickLit(float k, float fs) {{
+    for (int i = 0; i < PICK_TRIES; i++) {{
+        int c = min(int(glitchHash(k, fs + 100.0 + float(i) * 13.0) * float(N * N)), N * N - 1);
+        if (logoAt(c) > LIT_THRESHOLD) return c;
+    }}
+    return -1;
+}}
+
+// GLITCH_SLOTS independent slots, each kills one random lit pixel once per
+// cycle, so at most GLITCH_SLOTS pixels are off at the same time.
+bool isDead(int idx) {{
+    for (int s = 0; s < GLITCH_SLOTS; s++) {{
+        float fs = float(s);
+        float phase = iTime / GLITCH_EVERY + fs / float(GLITCH_SLOTS);
+        float k = floor(phase);
+        float local = (phase - k) * GLITCH_EVERY;
+        float start = glitchHash(k, fs) * (GLITCH_EVERY - GLITCH_TIME);
+        if (local >= start && local < start + GLITCH_TIME) {{
+            if (pickLit(k, fs) == idx) return true;
+        }}
+    }}
+    return false;
+}}
+
+// Reactions. Ghostty sets iTimeCursorChange when the cursor moves (typing, or
+// program output) and iTimeFocus when the window gains or loses focus.
+const bool REACT_TYPE_GLITCH = {"true" if s["react_type_glitch"] else "false"};
+const bool REACT_FOCUS = {"true" if s["react_focus"] else "false"};
+const bool REACT_TYPE_GLOW = {"true" if s["react_type_glow"] else "false"};
+const float ERODE_AMOUNT = {s["erode_amount"]:.2f};  // share of the logo hidden while typing
+const float ERODE_MOVE = {s["erode_move"]:.2f};  // share of pixels re-rolled on each key
+const float ERODE_HOLD = {ERODE_HOLD:.2f};
+const float ERODE_RELEASE = {ERODE_RELEASE:.2f};
+const float ERODE_SOFT = {ERODE_SOFT:.2f};
+const float FOCUS_DIP = {FOCUS_DIP:.2f};
+const float FOCUS_HOLD = {FOCUS_HOLD:.2f};
+const float FOCUS_RELEASE = {FOCUS_RELEASE:.2f};
+const float FOCUS_RATE = {FOCUS_RATE:.2f};
+const float GLOW_BOOST = {GLOW_BOOST:.2f};
+const float GLOW_HOLD = {GLOW_HOLD:.2f};
+const float GLOW_RELEASE = {GLOW_RELEASE:.2f};
+
+// Envelope: 1 for `hold` seconds after an event, then a smooth fade over `rel`.
+float release(float age, float hold, float rel) {{
+    return 1.0 - smoothstep(hold, hold + rel, age);
+}}
+
+// How much cell `idx` is hidden (0..1) `age` s after the last cursor change.
+// Each pixel has a fixed rank; each change re-rolls ERODE_MOVE of them, so the
+// hidden set shifts with every key. Pixels hide at once, then come back one by one.
+float erodeGone(int idx, float seed, float age) {{
+    float rank = glitchHash(float(idx), seed + 31.0) < ERODE_MOVE
+        ? glitchHash(float(idx), seed) : glitchHash(float(idx), 300.0);
+    if (rank >= ERODE_AMOUNT) return 0.0;
+    float u = rank / ERODE_AMOUNT;  // the pixel's place in the return order
+    return clamp((release(age, ERODE_HOLD, ERODE_RELEASE) - u * (1.0 - ERODE_SOFT)) / ERODE_SOFT, 0.0, 1.0);
+}}
+
+// Multiplier for one logo cell's coverage.
+float cellFactor(int idx) {{
+    float f = 1.0;
+    float typeAge = iTime - iTimeCursorChange;
+    if (REACT_TYPE_GLITCH) {{
+        if (typeAge < ERODE_HOLD + ERODE_RELEASE) {{
+            f *= 1.0 - erodeGone(idx, mod(iTimeCursorChange, 1000.0), typeAge);
+        }}
+    }}
+    if (REACT_FOCUS) {{
+        float k = release(iTime - iTimeFocus, FOCUS_HOLD, FOCUS_RELEASE);
+        if (glitchHash(floor(iTime * FOCUS_RATE), 7.0) < 0.5) f *= 1.0 - FOCUS_DIP * k;
+    }}
+    if (REACT_TYPE_GLOW) {{
+        f *= 1.0 + GLOW_BOOST * release(typeAge, GLOW_HOLD, GLOW_RELEASE);
+    }}
+    return f;
+}}
+
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {{
+    vec2 uv = fragCoord / iResolution.xy;
+    vec4 t = texture(iChannel0, uv);  // terminal: sample with raw coordinates
+
+    // pos: pixel position with y pointing up, whatever the platform origin.
+    vec2 pos = FLIP_Y ? vec2(fragCoord.x, iResolution.y - fragCoord.y) : fragCoord;
+    vec3 grad = mix(BOTTOM_COLOR, TOP_COLOR, pos.y / iResolution.y);
+
+    float side = iResolution.y * LOGO_SIZE;
+    vec2 p = (pos - (0.5 + LOGO_OFFSET) * iResolution.xy) / side + 0.5;
+    if (all(greaterThanEqual(p, vec2(0.0))) && all(lessThan(p, vec2(1.0)))) {{
+        ivec2 cell = ivec2(p * float(N));
+        cell.y = N - 1 - cell.y;  // LOGO row 0 is the top of the image
+        int idx = cell.y * N + cell.x;
+        float cover = (GLITCH && isDead(idx)) ? 0.0 : logoAt(idx) * cellFactor(idx);
+        grad = mix(grad, LOGO_COLOR, min(cover * LOGO_OPACITY, 1.0));
+    }}
+
+    float lum = dot(t.rgb, vec3(0.299, 0.587, 0.114));
+    fragColor = vec4(mix(grad, t.rgb, smoothstep(0.05, 0.4, lum)), t.a);
+}}
+"""
+
+
+def validate_shader(source):
+    """Compile with glslangValidator. Returns None if unavailable, else (ok, log)."""
+    exe = shutil.which("glslangValidator")
+    if exe is None:
+        return None
+    wrapped = (
+        "#version 430 core\n"
+        "uniform vec3 iResolution;\n"
+        "uniform float iTime;\n"
+        "uniform float iTimeCursorChange;\n"
+        "uniform float iTimeFocus;\n"
+        "uniform sampler2D iChannel0;\n"
+        "layout(location = 0) out vec4 _fragColor;\n"
+        f"{source}\n"
+        "void main() { mainImage(_fragColor, gl_FragCoord.xy); }\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "shader.frag"
+        path.write_text(wrapped)
+        result = subprocess.run([exe, str(path)], capture_output=True, text=True)
+    return result.returncode == 0, (result.stdout + result.stderr).strip()
+
+
+def gradient_pixels(s, w=PREVIEW_W, h=PREVIEW_H):
+    """The shader's background gradient as an (h, w, 3) float array in 0..1."""
+    bottom = np.array(hex_to_rgb01(s["bottom"]), np.float32)
+    top = np.array(hex_to_rgb01(s["top"]), np.float32)
+    uv_y = (h - 0.5 - np.arange(h, dtype=np.float32)) / h  # image row 0 is the top of the window
+    return np.ascontiguousarray(np.broadcast_to((bottom + (top - bottom) * uv_y[:, None])[:, None, :], (h, w, 3)))
+
+
+def logo_region(grid, s, w=PREVIEW_W, h=PREVIEW_H):
+    """Where the logo lands, with the same math as the shader: (row mask, column
+    mask, coverage array for that block) or None."""
+    if grid is None:
+        return None
+    n = grid.shape[0]
+    side = h * s["size"]
+    px = (np.arange(w) + 0.5 - w * (0.5 + s["offset_x"])) / side + 0.5
+    py = (h * (0.5 - s["offset_y"]) - (np.arange(h) + 0.5)) / side + 0.5  # bottom-up, like fragCoord
+    vx = (px >= 0) & (px < 1)
+    vy = (py >= 0) & (py < 1)
+    if not vx.any() or not vy.any():
+        return None
+    cx = (px[vx] * n).astype(int)
+    rows = n - 1 - (py[vy] * n).astype(int)
+    amount = np.minimum(grid[np.ix_(rows, cx)] * s["opacity"], 1.0).astype(np.float32)
+    return vy, vx, amount
+
+
+def blend_logo(region, amount):
+    """Mix LOGO_COLOR into a block of pixels by `amount` (the shader's mix())."""
+    return region + (np.array(LOGO_COLOR, np.float32) - region) * amount[..., None]
+
+
+def config_line(path):
+    p = Path(path).expanduser()
+    try:
+        shown = "~/" + str(p.relative_to(Path.home()))
+    except ValueError:
+        shown = str(p)
+    return f"custom-shader = {shown}"

@@ -1,0 +1,17 @@
+# Handoff notes and old versions
+HANDOFF*.md
+archive/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Local app settings (contains personal file paths)
+ghostty_shader_gui.json
+
+# macOS
+.DS_Store
+
+# Terminal cheatsheet created during this project
+TERMINAL_CHEATSHEET.md
