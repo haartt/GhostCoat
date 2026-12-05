@@ -13,10 +13,11 @@ import time
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PIL import Image, ImageDraw, ImageFilter
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QAction, QColor, QFont, QFontDatabase, QFontMetricsF, QImage,
-                           QKeySequence, QPainter, QPen, QPixmap, QSurfaceFormat,
-                           QVector3D, QVector4D)
+                           QKeySequence, QLinearGradient, QPainter, QPalette, QPen, QPixmap,
+                           QRadialGradient, QSurfaceFormat, QVector3D, QVector4D)
 from PySide6.QtOpenGL import (QOpenGLShader, QOpenGLShaderProgram, QOpenGLTexture,
                               QOpenGLVertexArrayObject)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
@@ -29,13 +30,15 @@ import ghostcoat_engine as eng
 MAC = sys.platform == "darwin"
 MOD = "⌘" if MAC else "ctrl+"
 
-# Look: dark, monospace, hairlines, one accent.
-BG = "#0b0c0f"
-LINE = "#1f232b"
-TEXT = "#c9ced8"
-DIM = "#646b78"
-ACCENT = "#8ab4ff"
-ERROR = "#ff8080"
+# Look: monospace, hairlines, one accent. Light or dark follows the system
+# setting, the accent follows the system accent color; C holds the colors in use.
+THEMES = {
+    "dark": {"bg": "#0b0c0f", "line": "#1f232b", "text": "#c9ced8", "dim": "#646b78",
+             "error": "#ff8080", "accent": "#8ab4ff"},
+    "light": {"bg": "#f3f4f6", "line": "#dadde3", "text": "#1e2228", "dim": "#7b828e",
+              "error": "#c62828", "accent": "#2f6fd6"},
+}
+C = dict(THEMES["dark"], dark=True)
 PANEL_W = 330
 FONT_SIZE = 12
 
@@ -43,7 +46,25 @@ TERM_BG = QColor("#000000")  # Ghostty's iChannel0: the terminal with its own ba
 TERM_FG = QColor("#e6e8ee")
 TERM_FONT_PT = 13
 PROMPT = "ghost ~ % "
-PREVIEW_ASPECT = eng.PREVIEW_W / eng.PREVIEW_H  # 16:10
+
+# Preview device, in units of the 560 x 350 screen (scaled with the window).
+BEZEL = 34  # frame thickness around the screen
+SHADOW = 18  # room around the frame for its drop shadow
+SCREEN_RADIUS = 18
+# Frame layers, outside in: (inset, corner radius, top color, bottom color):
+# outer metal, bevel, face, black bezel, dark lip around the glass.
+FRAME = {
+    "light": ((0, 46, (238, 240, 243), (128, 133, 140)),
+              (3, 43, (112, 117, 124), (226, 229, 233)),
+              (6, 40, (214, 218, 223), (156, 161, 168)),
+              (14, 32, (4, 5, 8), (22, 24, 30)),
+              (BEZEL - 5, 22, (0, 0, 0), (0, 0, 0))),
+    "dark": ((0, 46, (112, 116, 124), (40, 42, 48)),
+             (3, 43, (32, 34, 39), (104, 108, 116)),
+             (6, 40, (78, 82, 90), (48, 51, 57)),
+             (14, 32, (4, 5, 8), (16, 18, 22)),
+             (BEZEL - 5, 22, (0, 0, 0), (0, 0, 0))),
+}
 
 
 def mono_family():
@@ -58,7 +79,24 @@ def mono_family():
     return QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family()
 
 
+def system_theme(app):
+    """The colors the system asks for: light or dark, and its accent color."""
+    scheme = app.styleHints().colorScheme()
+    if scheme == Qt.ColorScheme.Unknown:  # e.g. some Linux desktops: judge by the palette
+        dark = app.palette().color(QPalette.ColorRole.Window).lightness() < 128
+    else:
+        dark = scheme == Qt.ColorScheme.Dark
+    theme = dict(THEMES["dark" if dark else "light"], dark=dark)
+    accent = app.palette().color(QPalette.ColorRole.Accent)
+    if accent.isValid() and accent.saturation() > 40:  # a gray accent means "none set"
+        if dark and accent.lightness() < 140:
+            accent = accent.lighter(135)
+        theme["accent"] = accent.name()
+    return theme
+
+
 def stylesheet(family):
+    BG, LINE, TEXT, DIM, ACCENT, ERROR = (C[k] for k in ("bg", "line", "text", "dim", "accent", "error"))
     return f"""
     * {{ font-family: "{family}"; font-size: {FONT_SIZE}px; color: {TEXT}; }}
     QMainWindow, QWidget#root, QScrollArea, QWidget#panel {{ background: {BG}; }}
@@ -126,7 +164,7 @@ void main() {
 """
 
 # Ghostty's uniforms and macros, then the generated shader, then a main() that
-# also rounds the preview's corners and draws its hairline border.
+# also rounds the screen's corners into the black lip of the bezel.
 FRAGMENT_HEAD = """#version 330 core
 uniform vec3 iResolution;
 uniform float iTime;
@@ -152,8 +190,7 @@ uniform int iFocus;
 #define CURSORSTYLE_BAR 2
 #define CURSORSTYLE_UNDERLINE 3
 #define CURSORSTYLE_LOCK 4
-uniform vec3 uBg;        // window background, outside the rounded corners
-uniform vec3 uBorder;    // hairline border color
+uniform vec3 uBg;        // bezel lip, outside the rounded corners
 uniform float uRadius;   // corner radius, device px
 uniform int uTopLeft;    // 1: fragCoord origin top-left (Ghostty on macOS)
 out vec4 ghostcoatOut;
@@ -169,9 +206,7 @@ void main() {
     vec2 q = abs(gl_FragCoord.xy - half_) - (half_ - vec2(uRadius));
     float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - uRadius;  // < 0 inside
     float inside = clamp(0.5 - d, 0.0, 1.0);
-    float edge = clamp(1.0 - abs(d + 1.0), 0.0, 1.0);
-    vec3 rgb = mix(c.rgb, uBorder, edge);
-    ghostcoatOut = vec4(mix(uBg, rgb, inside), 1.0);
+    ghostcoatOut = vec4(mix(uBg, c.rgb, inside), 1.0);
 }
 """
 
@@ -241,7 +276,7 @@ class ShaderView(QOpenGLWidget):
         super().__init__()
         self.term = terminal
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setMinimumSize(320, 200)
+        self.radius = 10.0  # screen corner radius, logical px (set by Device)
         self.t0 = time.monotonic()
         self.t_change = self.t_focus = -100.0  # like iTimeCursorChange / iTimeFocus
         self.top_left = True
@@ -324,7 +359,7 @@ class ShaderView(QOpenGLWidget):
             self._build()
         f = self.context().functions()
         if self._program is None:
-            f.glClearColor(0.04, 0.05, 0.06, 1.0)
+            f.glClearColor(0.0, 0.0, 0.0, 1.0)
             f.glClear(0x4000)  # GL_COLOR_BUFFER_BIT
             return
         dpr = self.devicePixelRatioF()
@@ -352,11 +387,8 @@ class ShaderView(QOpenGLWidget):
         p.setUniformValue1i("iPreviousCursorStyle", 2)
         p.setUniformValue1i("iCursorVisible", 1)
         p.setUniformValue1i("uTopLeft", 1 if self.top_left else 0)
-        bg = QColor(BG)
-        border = QColor(ACCENT if self.hasFocus() else LINE)
-        p.setUniformValue("uBg", QVector3D(bg.redF(), bg.greenF(), bg.blueF()))
-        p.setUniformValue("uBorder", QVector3D(border.redF(), border.greenF(), border.blueF()))
-        p.setUniformValue1f("uRadius", 10 * dpr)
+        p.setUniformValue("uBg", QVector3D(0.0, 0.0, 0.0))
+        p.setUniformValue1f("uRadius", self.radius * dpr)
         tex.bind(0)
         p.setUniformValue1i("iChannel0", 0)
         self._vao.bind()
@@ -405,19 +437,92 @@ class ShaderView(QOpenGLWidget):
         self.focus_changed.emit()
 
 
-class AspectBox(QWidget):
-    """Centers one child at a fixed aspect ratio."""
+class Device(QWidget):
+    """The preview as a little display: drop shadow, metal frame, black bezel
+    with a power LED that lights while the preview has focus, and the shader
+    view as its screen. Keeps the screen at 16:10 and scales with the widget."""
 
-    def __init__(self, child, aspect):
+    def __init__(self, view):
         super().__init__()
-        self.child, self.aspect = child, aspect
-        child.setParent(self)
+        self.view = view
+        view.setParent(self)
+        self.k = 1.0
+        self.outer = QRectF()
+        self._shadow_key = self._shadow = None
 
     def resizeEvent(self, _e):
-        w, h = self.width(), self.height()
-        cw = min(w, round(h * self.aspect))
-        ch = round(cw / self.aspect)
-        self.child.setGeometry((w - cw) // 2, (h - ch) // 2, cw, ch)
+        uw = eng.PREVIEW_W + 2 * (BEZEL + SHADOW)
+        uh = eng.PREVIEW_H + 2 * (BEZEL + SHADOW)
+        self.k = k = min(self.width() / uw, self.height() / uh)
+        sw, sh, m = round(eng.PREVIEW_W * k), round(eng.PREVIEW_H * k), round((BEZEL + SHADOW) * k)
+        x, y = (self.width() - sw - 2 * m) // 2, (self.height() - sh - 2 * m) // 2
+        self.outer = QRectF(x, y, sw + 2 * m, sh + 2 * m)
+        self.view.radius = SCREEN_RADIUS * k
+        self.view.setGeometry(x + m, y + m, sw, sh)
+
+    def box(self, inset, dy=0.0):
+        """The frame's rect `inset` units inside its outer edge."""
+        k, s = self.k, SHADOW * self.k
+        return self.outer.adjusted(s + inset * k, s + (inset + dy) * k,
+                                   -(s + inset * k), -(s + (inset - dy) * k))
+
+    def shadow_rect(self):
+        """Where the shadow image goes: self.outer plus room for the blur to fade out."""
+        pad = 3 * 11 * self.k  # 3 sigma
+        return self.outer.adjusted(-pad, -pad, pad, pad)
+
+    def shadow(self):
+        """Soft drop shadow image for shadow_rect(), blurred at quarter size (it is blurry anyway)."""
+        rect = self.shadow_rect()
+        key = (rect.width(), rect.height(), C["dark"])
+        if key != self._shadow_key:
+            q = 0.25
+            w, h = max(round(rect.width() * q), 1), max(round(rect.height() * q), 1)
+            b = self.box(2, dy=7).translated(-rect.topLeft())
+            mask = Image.new("L", (w, h), 0)
+            ImageDraw.Draw(mask).rounded_rectangle(
+                (b.left() * q, b.top() * q, b.right() * q, b.bottom() * q), radius=46 * self.k * q, fill=255)
+            mask = mask.filter(ImageFilter.GaussianBlur(11 * self.k * q))
+            alpha = 0.7 if C["dark"] else 0.5
+            rgba = np.zeros((h, w, 4), np.uint8)
+            rgba[..., 3] = (np.asarray(mask, np.float32) * alpha).astype(np.uint8)
+            img = QImage(rgba.data, w, h, 4 * w, QImage.Format.Format_RGBA8888)
+            self._shadow, self._shadow_key = img.copy(), key
+        return self._shadow
+
+    def paintEvent(self, _e):
+        k = self.k
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.drawImage(self.shadow_rect(), self.shadow())
+        p.setPen(Qt.PenStyle.NoPen)
+        for inset, radius, top, bottom in FRAME["dark" if C["dark"] else "light"]:
+            r = self.box(inset)
+            g = QLinearGradient(r.topLeft(), r.bottomLeft())
+            g.setColorAt(0, QColor(*top))
+            g.setColorAt(1, QColor(*bottom))
+            p.setBrush(g)
+            p.drawRoundedRect(r, radius * k, radius * k)
+        # Light catching the top edge of the metal.
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 70 if C["dark"] else 150), 1))
+        p.drawRoundedRect(self.box(0).adjusted(0.5, 0.5, -0.5, -0.5), 46 * k, 46 * k)
+        # Power LED, centered in the bezel under the screen.
+        c = QPointF(self.outer.center().x(), self.box(14).bottom() - (BEZEL - 14) / 2 * k + 1.5 * k)
+        r = max(2.2 * k, 1.5)
+        p.setPen(Qt.PenStyle.NoPen)
+        if self.view.hasFocus():
+            on = QColor(C["accent"])
+            glow = QRadialGradient(c, r * 5)
+            glow.setColorAt(0, QColor(on.red(), on.green(), on.blue(), 110))
+            glow.setColorAt(1, QColor(on.red(), on.green(), on.blue(), 0))
+            p.setBrush(glow)
+            p.drawEllipse(c, r * 5, r * 5)
+            p.setBrush(on.lighter(120))
+        else:
+            p.setBrush(QColor(38, 40, 46))
+        p.drawEllipse(c, r, r)
 
 
 # ---------------------------------------------------------------- panel widgets
@@ -432,12 +537,12 @@ class Section(QWidget):
 
     def paintEvent(self, _e):
         p = QPainter(self)
-        p.setPen(QColor(DIM))
+        p.setPen(QColor(C["dim"]))
         fm = p.fontMetrics()
         y = self.height() - 8
         p.drawText(0, y, self.title)
         x = fm.horizontalAdvance(self.title) + 8
-        p.setPen(QPen(QColor(LINE), 1))
+        p.setPen(QPen(QColor(C["line"]), 1))
         mid = y - fm.ascent() // 2 + 1
         p.drawLine(x, mid, self.width(), mid)
 
@@ -504,7 +609,7 @@ class ColorRow(QWidget):
 
     def _paint(self):
         self.hex.setText(self.color)
-        self.swatch.setStyleSheet(f"background: {self.color}; border: 1px solid {LINE};")
+        self.swatch.setStyleSheet(f"background: {self.color}; border: 1px solid {C['line']};")
 
     def _typed(self):
         c = QColor(self.hex.text())
@@ -526,9 +631,11 @@ class ColorRow(QWidget):
 class Window(QMainWindow):
     def __init__(self, family):
         super().__init__()
+        self.family = family
         self.s = eng.load_settings()
         self._grid_key = self._grid = None
         self.sliders, self.checks = {}, {}
+        self._themed = False
         self.setWindowTitle("ghostcoat")
         self.setAcceptDrops(True)
         self.setMinimumSize(780, 520)
@@ -540,6 +647,8 @@ class Window(QMainWindow):
         self.view.compiled.connect(self.on_compiled)
         self.view.dragged.connect(self.on_drag)
         self.view.focus_changed.connect(self.update_hint)
+        self.device = Device(self.view)
+        self.view.focus_changed.connect(self.device.update)
 
         root = QWidget(objectName="root")
         self.setCentralWidget(root)
@@ -551,9 +660,9 @@ class Window(QMainWindow):
         outer.addLayout(body, 1)
 
         stage = QVBoxLayout()
-        stage.setContentsMargins(28, 24, 28, 14)
-        stage.setSpacing(10)
-        stage.addWidget(AspectBox(self.view, PREVIEW_ASPECT), 1)
+        stage.setContentsMargins(16, 12, 16, 14)
+        stage.setSpacing(4)
+        stage.addWidget(self.device, 1)
         self.hint = dim_label()
         self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         stage.addWidget(self.hint)
@@ -579,6 +688,10 @@ class Window(QMainWindow):
 
         self._rebuild = QTimer(self, singleShot=True, interval=40)
         self._rebuild.timeout.connect(self.rebuild_shader)
+        self._retheme = QTimer(self, singleShot=True, interval=0)
+        self._retheme.timeout.connect(self.apply_theme)
+        QApplication.styleHints().colorSchemeChanged.connect(self._retheme.start)
+        self.apply_theme()
         QApplication.instance().applicationStateChanged.connect(self.on_app_state)
         self.update_output()
         self.update_logo_info()
@@ -609,7 +722,6 @@ class Window(QMainWindow):
         self.thumb = QLabel()
         self.thumb.setFixedSize(40, 40)
         self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.thumb.setStyleSheet(f"border: 1px solid {LINE};")
         lay.addWidget(self.thumb)
         info = QVBoxLayout()
         info.setSpacing(0)
@@ -646,6 +758,10 @@ class Window(QMainWindow):
         self.slider("erode_move", "movement per key", 0.0, 1.0, 0.01, "{:.0%}".format)
         self.check("react_type_glow", "glow while typing")
         self.check("react_focus", "flicker on focus")
+
+        self.add(Section("glass"))
+        self.check("gloss", "reflection")
+        self.slider("gloss_strength", "strength", 0.0, 0.3, 0.01, "{:.0%}".format)
 
         self.add(Section("output"))
         row = QWidget()
@@ -756,6 +872,27 @@ class Window(QMainWindow):
         if state == Qt.ApplicationState.ApplicationActive:
             self.view.t_focus = self.view.now()
 
+    def changeEvent(self, e):
+        # The system theme or accent color changed. Deferred, so the palette has settled.
+        if e.type() in (QEvent.Type.ThemeChange, QEvent.Type.ApplicationPaletteChange):
+            self._retheme.start()
+        super().changeEvent(e)
+
+    def apply_theme(self):
+        app = QApplication.instance()
+        theme = system_theme(app)
+        if theme == C and self._themed:
+            return
+        self._themed = True
+        C.update(theme)
+        app.setStyleSheet(stylesheet(self.family))
+        self.thumb.setStyleSheet(f"border: 1px solid {C['line']};")
+        for row in self.colors.values():
+            row._paint()
+        self.set_status(self.status.text(), bool(self.status.property("error")))
+        self.update()
+        self.device.update()
+
     def dragEnterEvent(self, e):
         if any(u.toLocalFile().lower().endswith(".png") for u in e.mimeData().urls()):
             e.acceptProposedAction()
@@ -776,7 +913,7 @@ class Window(QMainWindow):
     def set_status(self, text, error=False):
         self.status.setText(text)
         self.status.setProperty("error", error)
-        self.status.setStyleSheet(f"color: {ERROR};" if error else "")
+        self.status.setStyleSheet(f"color: {C['error']};" if error else "")
 
     def update_hint(self):
         if self.view.hasFocus():
@@ -888,8 +1025,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("ghostcoat")
     family = mono_family()
-    app.setStyleSheet(stylesheet(family))
-    win = Window(family)
+    win = Window(family)  # applies the system theme
     win.show()
     sys.exit(app.exec())
 

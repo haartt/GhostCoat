@@ -68,6 +68,8 @@ DEFAULTS = {
     "erode_move": 0.5,  # share of pixels re-rolled on each key (movement)
     "react_focus": True,  # click/focus window: logo flickers
     "react_type_glow": True,  # typing: logo brightens, then fades
+    "gloss": False,  # glass reflection over the whole terminal
+    "gloss_strength": 0.08,  # how white the reflection gets (0..1)
     "flip_y": True,  # Ghostty on macOS: fragCoord origin is top-left
     "output": str(DEFAULT_OUTPUT),
 }
@@ -333,6 +335,18 @@ float cellFactor(int idx) {{
     return f;
 }}
 
+// Glass reflection: a curved highlight over the upper left, like light on a
+// screen, brighter toward the top. Drawn over everything, text included.
+const bool GLOSS = {"true" if s["gloss"] else "false"};
+const float GLOSS_STRENGTH = {s["gloss_strength"]:.3f};
+
+float glassGloss(vec2 pos) {{  // pos: pixels, y up
+    vec2 u = vec2(pos.x / iResolution.x, 1.0 - pos.y / iResolution.y);  // 0,0 = top left
+    float e = pow((u.x - 0.12) / 1.25, 2.0) + pow((u.y + 0.95) / 1.42, 2.0);
+    float inside = clamp((1.0 - e) * 40.0, 0.0, 1.0);  // soft edge of the curve
+    return inside * (0.35 + 0.65 * clamp(1.0 - u.y / 0.5, 0.0, 1.0));
+}}
+
 void mainImage(out vec4 fragColor, in vec2 fragCoord) {{
     vec2 uv = fragCoord / iResolution.xy;
     vec4 t = texture(iChannel0, uv);  // terminal: sample with raw coordinates
@@ -353,6 +367,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {{
 
     float lum = dot(t.rgb, vec3(0.299, 0.587, 0.114));
     fragColor = vec4(mix(grad, t.rgb, smoothstep(0.05, 0.4, lum)), t.a);
+    if (GLOSS) fragColor.rgb = mix(fragColor.rgb, vec3(1.0), GLOSS_STRENGTH * glassGloss(pos));
 }}
 """
 
