@@ -22,8 +22,18 @@ custom-shader = ~/.config/ghostty/shaders/ghostcoat.glsl
 
 Reload Ghostty with `cmd+shift+,` (macOS) or `ctrl+shift+,` (Linux).
 
+## Build the macOS app
+
+```
+.venv/bin/pip install pyinstaller
+./build_app.sh
+```
+
+This creates `dist/GhostCoat.app`. Drag it to `/Applications`. The app stores its settings in `~/Library/Application Support/GhostCoat/`.
+
 ## Files
 
 - `ghostcoat_qt.py`: the app (Qt).
 - `ghostcoat_engine.py`: generates the shader and stores the settings.
+- `build_app.sh`: builds `dist/GhostCoat.app`.
 - `ghostty_shader_gui.py`: the older Tk version.

@@ -10,8 +10,10 @@ Requires: Pillow, numpy.
 
 import json
 import math
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -19,7 +21,10 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-SETTINGS_PATH = Path(__file__).with_name("ghostty_shader_gui.json")
+if getattr(sys, "frozen", False):  # inside GhostCoat.app, whose bundle is read-only
+    SETTINGS_PATH = Path.home() / "Library/Application Support/GhostCoat/ghostty_shader_gui.json"
+else:
+    SETTINGS_PATH = Path(__file__).with_name("ghostty_shader_gui.json")
 # Ghostty reads ~/.config/ghostty on both macOS and Linux.
 DEFAULT_OUTPUT = Path.home() / ".config/ghostty/shaders/ghostcoat.glsl"
 
@@ -89,6 +94,7 @@ def load_settings():
 
 def save_settings(settings):
     try:
+        SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
         SETTINGS_PATH.write_text(json.dumps(settings, indent=2))
     except OSError:
         pass  # Remembering settings is a convenience; never block on it.
@@ -374,7 +380,9 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {{
 
 def validate_shader(source):
     """Compile with glslangValidator. Returns None if unavailable, else (ok, log)."""
-    exe = shutil.which("glslangValidator")
+    # Apps opened from Finder get a minimal PATH, so also look where Homebrew installs.
+    path = os.pathsep.join([os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin"])
+    exe = shutil.which("glslangValidator", path=path)
     if exe is None:
         return None
     wrapped = (

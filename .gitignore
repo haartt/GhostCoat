@@ -19,3 +19,8 @@ TERMINAL_CHEATSHEET.md
 # Archive
 archive
 
+
+# App bundle build output (./build_app.sh)
+build/
+dist/
+*.spec

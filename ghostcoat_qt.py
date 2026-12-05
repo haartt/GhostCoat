@@ -15,9 +15,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QAction, QColor, QFont, QFontDatabase, QFontMetricsF, QImage,
-                           QKeySequence, QLinearGradient, QPainter, QPalette, QPen, QPixmap,
-                           QRadialGradient, QSurfaceFormat, QVector3D, QVector4D)
+from PySide6.QtGui import (QAction, QColor, QFont, QFontDatabase, QFontMetricsF, QIcon,
+                           QImage, QKeySequence, QLinearGradient, QPainter, QPalette, QPen,
+                           QPixmap, QRadialGradient, QSurfaceFormat, QVector3D, QVector4D)
 from PySide6.QtOpenGL import (QOpenGLShader, QOpenGLShaderProgram, QOpenGLTexture,
                               QOpenGLVertexArrayObject)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
@@ -1024,6 +1024,7 @@ def main():
     QSurfaceFormat.setDefaultFormat(fmt)
     app = QApplication(sys.argv)
     app.setApplicationName("ghostcoat")
+    app.setWindowIcon(QIcon(str(Path(__file__).parent / "icon" / "ghostcoat_icon.png")))
     family = mono_family()
     win = Window(family)  # applies the system theme
     win.show()
