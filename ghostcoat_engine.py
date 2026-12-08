@@ -11,6 +11,7 @@ Requires: Pillow, numpy.
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -41,12 +42,17 @@ GLITCH_PICK_TRIES = 24  # random cells tried to find a lit one to switch off
 # the logo pixels. Each pixel has a fixed random rank, and each change re-rolls
 # the rank of an `erode_move` share of them, so the hidden set shifts a little
 # with every key while the amount stays steady. The shader has no memory between
-# frames (it only knows the time of the last change), so pixels hide at once:
-# a fade-in would restart, and flash the whole logo, on every key. After the last
-# change the pixels stay hidden for ERODE_HOLD, then come back one by one.
+# frames (it only knows the time of the last change), so the fixed-rank pixels
+# hide at once: a fade-in would restart, and flash the whole logo, on every key.
+# The re-rolled pixels start from their fixed-rank state and switch to their new
+# one at random moments within ERODE_CHURN, each with a short fade, so every key
+# makes a few pixels sparkle on and off instead of jumping together. After the
+# last change the pixels stay hidden for ERODE_HOLD, then come back one by one
+# in random order over `erode_release` seconds.
 ERODE_HOLD = 1.5  # seconds the eroded logo stays after the last change
-ERODE_RELEASE = 5.0  # seconds for all pixels to come back
 ERODE_SOFT = 0.15  # how much the pixels' return overlaps (0 = one after another)
+ERODE_CHURN = 0.35  # seconds over which a key's re-rolled pixels switch
+ERODE_FADE = 0.08  # seconds one re-rolled pixel takes to fade
 FOCUS_DIP = 0.45  # how much the logo dims on a flicker (0..1)
 FOCUS_HOLD = 0.1
 FOCUS_RELEASE = 1.2
@@ -70,11 +76,14 @@ DEFAULTS = {
     "glitch_max": 2,  # max broken pixels at the same time (one per slot)
     "react_type_glitch": True,  # typing erodes the logo, pixel by pixel
     "erode_amount": 0.7,  # share of the logo hidden while typing
-    "erode_move": 0.5,  # share of pixels re-rolled on each key (movement)
+    "erode_move": 0.25,  # share of pixels re-rolled on each key (movement)
+    "erode_release": 5.0,  # seconds for all hidden pixels to come back
     "react_focus": True,  # click/focus window: logo flickers
     "react_type_glow": True,  # typing: logo brightens, then fades
     "gloss": False,  # glass reflection over the whole terminal
     "gloss_strength": 0.08,  # how white the reflection gets (0..1)
+    "window_opacity": 1.0,  # Ghostty background-opacity (written to its config)
+    "window_blur": 0,  # Ghostty background-blur radius, 0 = off (written to its config)
     "flip_y": True,  # Ghostty on macOS: fragCoord origin is top-left
     "output": str(DEFAULT_OUTPUT),
 }
@@ -189,13 +198,20 @@ def erode_seed(change_time):
     return change_time % 1000.0
 
 
-def erode_gone(size, amount, move, seed, age):
+def erode_gone(size, amount, move, rel, seed, age):
     """How much each cell is hidden (0..1), `age` seconds after a cursor change.
     Mirrors erodeGone() in the shader."""
-    rank = np.where(cell_hash(seed + 31.0)(size) < move, cell_hash(seed)(size), cell_hash(300.0)(size))
-    u = rank / max(amount, 1e-6)  # the pixel's place in the return order
-    stay = np.clip((release(age, ERODE_HOLD, ERODE_RELEASE) - u * (1 - ERODE_SOFT)) / ERODE_SOFT, 0.0, 1.0)
-    return np.where(rank < amount, stay, 0.0)
+    base = cell_hash(300.0)(size)
+    moved = cell_hash(seed + 31.0)(size) < move
+    rank = np.where(moved, cell_hash(seed)(size), base)
+    delay = cell_hash(seed + 57.0)(size) * ERODE_CHURN
+    switch = np.clip((age - delay) / ERODE_FADE, 0.0, 1.0)
+    switch = switch * switch * (3 - 2 * switch)  # smoothstep(delay, delay + FADE, age)
+    to = (rank < amount).astype(float)
+    gone = np.where(moved, (base < amount) + (to - (base < amount)) * switch, to)
+    u = np.minimum(rank / max(amount, 1e-6), 1.0)  # the pixel's place in the return order
+    back = np.clip((release(age, ERODE_HOLD, rel) - u * (1 - ERODE_SOFT)) / ERODE_SOFT, 0.0, 1.0)
+    return gone * back
 
 
 def effective_grid(grid, s, t, type_age, focus_age, change_time=-100.0):
@@ -206,8 +222,8 @@ def effective_grid(grid, s, t, type_age, focus_age, change_time=-100.0):
     if s["glitch"]:
         g.flat[list(dead_cells(grid, s["glitch_every"], s["glitch_max"], t))] = 0.0
     if s["react_type_glitch"]:
-        if type_age < ERODE_HOLD + ERODE_RELEASE:
-            gone = erode_gone(g.size, s["erode_amount"], s["erode_move"],
+        if type_age < ERODE_HOLD + s["erode_release"]:
+            gone = erode_gone(g.size, s["erode_amount"], s["erode_move"], s["erode_release"],
                               erode_seed(change_time), type_age)
             g *= 1.0 - gone.reshape(g.shape)
     if s["react_focus"]:
@@ -296,8 +312,10 @@ const bool REACT_TYPE_GLOW = {"true" if s["react_type_glow"] else "false"};
 const float ERODE_AMOUNT = {s["erode_amount"]:.2f};  // share of the logo hidden while typing
 const float ERODE_MOVE = {s["erode_move"]:.2f};  // share of pixels re-rolled on each key
 const float ERODE_HOLD = {ERODE_HOLD:.2f};
-const float ERODE_RELEASE = {ERODE_RELEASE:.2f};
+const float ERODE_RELEASE = {max(s["erode_release"], 0.1):.2f};
 const float ERODE_SOFT = {ERODE_SOFT:.2f};
+const float ERODE_CHURN = {ERODE_CHURN:.2f};
+const float ERODE_FADE = {ERODE_FADE:.2f};
 const float FOCUS_DIP = {FOCUS_DIP:.2f};
 const float FOCUS_HOLD = {FOCUS_HOLD:.2f};
 const float FOCUS_RELEASE = {FOCUS_RELEASE:.2f};
@@ -313,13 +331,23 @@ float release(float age, float hold, float rel) {{
 
 // How much cell `idx` is hidden (0..1) `age` s after the last cursor change.
 // Each pixel has a fixed rank; each change re-rolls ERODE_MOVE of them, so the
-// hidden set shifts with every key. Pixels hide at once, then come back one by one.
+// hidden set shifts with every key. Fixed pixels hide at once; re-rolled ones
+// leave their fixed state at a random moment within ERODE_CHURN, with a short
+// fade, so each key sparkles. Then all come back one by one, in random order.
 float erodeGone(int idx, float seed, float age) {{
-    float rank = glitchHash(float(idx), seed + 31.0) < ERODE_MOVE
-        ? glitchHash(float(idx), seed) : glitchHash(float(idx), 300.0);
-    if (rank >= ERODE_AMOUNT) return 0.0;
-    float u = rank / ERODE_AMOUNT;  // the pixel's place in the return order
-    return clamp((release(age, ERODE_HOLD, ERODE_RELEASE) - u * (1.0 - ERODE_SOFT)) / ERODE_SOFT, 0.0, 1.0);
+    float fi = float(idx);
+    float base = glitchHash(fi, 300.0);
+    bool moved = glitchHash(fi, seed + 31.0) < ERODE_MOVE;
+    float rank = moved ? glitchHash(fi, seed) : base;
+    float gone = rank < ERODE_AMOUNT ? 1.0 : 0.0;
+    if (moved) {{
+        float from = base < ERODE_AMOUNT ? 1.0 : 0.0;
+        float delay = glitchHash(fi, seed + 57.0) * ERODE_CHURN;
+        gone = mix(from, gone, smoothstep(delay, delay + ERODE_FADE, age));
+    }}
+    if (gone <= 0.0) return 0.0;
+    float u = min(rank / ERODE_AMOUNT, 1.0);  // the pixel's place in the return order
+    return gone * clamp((release(age, ERODE_HOLD, ERODE_RELEASE) - u * (1.0 - ERODE_SOFT)) / ERODE_SOFT, 0.0, 1.0);
 }}
 
 // Multiplier for one logo cell's coverage.
@@ -378,6 +406,65 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {{
 """
 
 
+SHADER_TAG = "// Generated by GhostCoat"
+# Shader constant -> setting, with a parser for the constant's GLSL text.
+_FLOAT = float
+_BOOL = lambda v: v == "true"
+_ARGS = lambda v: [float(x) for x in re.findall(r"-?[\d.]+", v[v.find("("):])]  # vecN(...) values
+_COLOR = lambda v: "#" + "".join(f"{round(c * 255):02x}" for c in _ARGS(v))
+SHADER_SETTINGS = {
+    "LOGO_OPACITY": ("opacity", _FLOAT),
+    "LOGO_SIZE": ("size", _FLOAT),
+    "FLIP_Y": ("flip_y", _BOOL),
+    "BOTTOM_COLOR": ("bottom", _COLOR),
+    "TOP_COLOR": ("top", _COLOR),
+    "GLITCH": ("glitch", _BOOL),
+    "GLITCH_EVERY": ("glitch_every", _FLOAT),
+    "GLITCH_SLOTS": ("glitch_max", int),
+    "REACT_TYPE_GLITCH": ("react_type_glitch", _BOOL),
+    "REACT_FOCUS": ("react_focus", _BOOL),
+    "REACT_TYPE_GLOW": ("react_type_glow", _BOOL),
+    "ERODE_AMOUNT": ("erode_amount", _FLOAT),
+    "ERODE_MOVE": ("erode_move", _FLOAT),
+    "ERODE_RELEASE": ("erode_release", _FLOAT),
+    "GLOSS": ("gloss", _BOOL),
+    "GLOSS_STRENGTH": ("gloss_strength", _FLOAT),
+}
+
+
+def read_shader(path):
+    """Settings and logo grid baked into a shader GhostCoat generated, so the app
+    can start from what Ghostty shows. None if the file is not one of ours.
+    Shaders from older versions lack some constants: those settings are left out."""
+    try:
+        source = Path(path).read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not source.startswith(SHADER_TAG):
+        return None
+    consts = dict(re.findall(r"^const \w+ (\w+) = ([^;]+);", source, re.M))
+    settings = {}
+    for name, (key, parse) in SHADER_SETTINGS.items():
+        if name in consts:
+            try:
+                settings[key] = parse(consts[name].strip())
+            except ValueError:
+                pass
+    offset = _ARGS(consts.get("LOGO_OFFSET", ""))
+    if len(offset) == 2:
+        settings["offset_x"], settings["offset_y"] = offset
+    grid = None
+    bits = re.search(r"LOGO_BITS\[\d+\] = uint\[\d+\]\(([^)]*)\)", source)
+    n = int(consts.get("N", "0"))
+    if bits and n:
+        words = np.array([int(w, 16) for w in re.findall(r"0x([0-9a-fA-F]+)u", bits.group(1))], np.uint64)
+        cells = (words[:, None] >> (np.arange(8, dtype=np.uint64) * 4)) & 15
+        if cells.size >= n * n:
+            grid = (cells.ravel()[:n * n] / LOGO_LEVELS).reshape(n, n).astype(np.float32)
+            settings["grid"] = n
+    return settings, grid
+
+
 def validate_shader(source):
     """Compile with glslangValidator. Returns None if unavailable, else (ok, log)."""
     # Apps opened from Finder get a minimal PATH, so also look where Homebrew installs.
@@ -433,6 +520,144 @@ def logo_region(grid, s, w=PREVIEW_W, h=PREVIEW_H):
 def blend_logo(region, amount):
     """Mix LOGO_COLOR into a block of pixels by `amount` (the shader's mix())."""
     return region + (np.array(LOGO_COLOR, np.float32) - region) * amount[..., None]
+
+
+# ---------------------------------------------------------------- ghostty config
+
+def ghostty_config_path():
+    """The Ghostty config file to edit. Ghostty loads these in order and later
+    files override earlier ones, so edit the last that exists, else the XDG one."""
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ghostty"
+    candidates = [xdg / "config.ghostty", xdg / "config"]
+    if sys.platform == "darwin":
+        app = Path.home() / "Library/Application Support/com.mitchellh.ghostty"
+        candidates += [app / "config.ghostty", app / "config"]
+    existing = [p for p in candidates if p.is_file()]
+    return existing[-1] if existing else xdg / "config"
+
+
+def _config_key(line):
+    """The key of an active `key = value` line, else None."""
+    text = line.strip()
+    if not text or text.startswith("#") or "=" not in text:
+        return None
+    return text.split("=", 1)[0].strip()
+
+
+def ghostty_shaders(path):
+    """Paths of the custom-shader lines in the config, in order."""
+    shaders = []
+    try:
+        for line in Path(path).read_text().splitlines():
+            if _config_key(line) == "custom-shader" and line.split("=", 1)[1].strip():
+                shaders.append(ghostty_shaders_line(line, path))
+    except OSError:
+        pass
+    return shaders
+
+
+def ghostty_shaders_line(line, path):
+    """The shader path of one custom-shader line, resolved like ghostty_shaders()."""
+    value = line.split("=", 1)[1].strip().strip('"').lstrip("?")
+    p = Path(value).expanduser()
+    return p if p.is_absolute() else Path(path).parent / p
+
+
+def ghostty_shader(path):
+    """The GhostCoat shader the config uses, or None."""
+    return next((p for p in ghostty_shaders(path) if read_shader(p) is not None), None)
+
+
+def sync_with_ghostty(settings):
+    """Start from what Ghostty shows: if its config uses a GhostCoat shader that is
+    not the one these settings save to, or that was written after they were saved,
+    take the settings and baked logo from it and save to it. Returns that shader or None."""
+    shader = ghostty_shader(ghostty_config_path())
+    if shader is None:
+        return None
+    try:
+        stored = SETTINGS_PATH.stat().st_mtime
+    except OSError:
+        stored = 0.0
+    output = Path(settings["output"] or DEFAULT_OUTPUT).expanduser()
+    if output == shader and shader.stat().st_mtime <= stored:
+        return None
+    imported, _grid = read_shader(shader)
+    settings.update(imported)
+    settings["output"] = str(shader)
+    settings["png_path"] = ""  # the logo is the one baked into the shader
+    return shader
+
+
+def read_ghostty_window(path):
+    """(opacity, blur radius) set in the config, each None if not set."""
+    values = {}
+    try:
+        for line in Path(path).read_text().splitlines():
+            key = _config_key(line)
+            if key:
+                values[key] = line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        return None, None
+    opacity = blur = None
+    try:
+        opacity = min(max(float(values["background-opacity"]), 0.0), 1.0)
+    except (KeyError, ValueError):
+        pass
+    raw = values.get("background-blur", values.get("background-blur-radius"))
+    if raw is not None:
+        blur = {"true": 20, "false": 0}.get(raw.lower())
+        if blur is None:
+            try:
+                blur = max(int(raw), 0)
+            except ValueError:
+                pass
+    return opacity, blur
+
+
+def write_ghostty_window(path, opacity, blur, shader=None):
+    """Set background-opacity and background-blur in the Ghostty config, and point
+    it at `shader`, keeping every other line. Existing lines are replaced in place,
+    missing ones appended; a custom-shader line for another GhostCoat shader is
+    replaced, other shaders are kept. The previous file is kept as <name>.bak."""
+    path = Path(path)
+    shader_line = None
+    if shader is not None:
+        shader = Path(shader).expanduser()
+        current = ghostty_shaders(path)
+        if shader not in current:
+            ours = next((p for p in current if read_shader(p) is not None), None)
+            shader_line = (ours, f"custom-shader = {shader}")
+    new = {"background-opacity": f"{opacity:.2f}",
+           "background-blur": str(int(blur)) if blur > 0 else "false",
+           "background-blur-radius": str(int(blur))}  # Ghostty before 1.1
+    try:
+        old = path.read_text()
+    except FileNotFoundError:
+        old = ""
+    lines = old.splitlines()
+    seen = set()
+    for i, line in enumerate(lines):
+        key = _config_key(line)
+        if key in new:
+            lines[i] = f"{key} = {new[key]}"
+            seen.add(key)
+        elif key == "custom-shader" and shader_line and shader_line[0] is not None \
+                and ghostty_shaders_line(line, path) == shader_line[0]:
+            lines[i], shader_line = shader_line[1], None
+    missing = [f"{k} = {new[k]}" for k in ("background-opacity", "background-blur") if k not in seen]
+    if shader_line:
+        missing.append(shader_line[1])
+    if missing:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines += missing
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if old:
+        path.with_name(path.name + ".bak").write_text(old)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("\n".join(lines) + "\n")
+    os.replace(tmp, path)
 
 
 def config_line(path):

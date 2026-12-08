@@ -10,7 +10,7 @@ Works on macOS and Linux.
 
 ```
 python3 -m venv .venv
-.venv/bin/pip install pyside6 pillow numpy
+.venv/bin/pip install -r requirements.txt
 .venv/bin/python ghostcoat_qt.py
 ```
 
@@ -25,7 +25,7 @@ Reload Ghostty with `cmd+shift+,` (macOS) or `ctrl+shift+,` (Linux).
 ## Build the macOS app
 
 ```
-.venv/bin/pip install pyinstaller
+.venv/bin/pip install pyinstaller==6.22.3
 ./build_app.sh
 ```
 
@@ -36,4 +36,5 @@ This creates `dist/GhostCoat.app`. Drag it to `/Applications`. The app stores it
 - `ghostcoat_qt.py`: the app (Qt).
 - `ghostcoat_engine.py`: generates the shader and stores the settings.
 - `build_app.sh`: builds `dist/GhostCoat.app`.
+- `requirements.txt`: the Python packages the app needs.
 - `ghostty_shader_gui.py`: the older Tk version.

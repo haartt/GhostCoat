@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Build dist/GhostCoat.app (macOS) with PyInstaller.
-# Needs: .venv with the app's packages plus pyinstaller (.venv/bin/pip install pyinstaller).
+# Needs: .venv with the app's packages (requirements.txt) plus pyinstaller (.venv/bin/pip install pyinstaller==6.22.3).
 # Run: ./build_app.sh
 set -euo pipefail
 cd "$(dirname "$0")"

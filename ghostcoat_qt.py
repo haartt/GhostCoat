@@ -45,6 +45,7 @@ FONT_SIZE = 12
 TERM_BG = QColor("#000000")  # Ghostty's iChannel0: the terminal with its own background
 TERM_FG = QColor("#e6e8ee")
 TERM_FONT_PT = 13
+BEHIND = (0.30, 0.32, 0.36)  # stand-in for the blurred desktop behind a translucent window
 PROMPT = "ghost ~ % "
 
 # Preview device, in units of the 560 x 350 screen (scaled with the window).
@@ -191,6 +192,7 @@ uniform int iFocus;
 #define CURSORSTYLE_UNDERLINE 3
 #define CURSORSTYLE_LOCK 4
 uniform vec3 uBg;        // bezel lip, outside the rounded corners
+uniform vec3 uBehind;    // what shows through a translucent window (blurred desktop)
 uniform float uRadius;   // corner radius, device px
 uniform int uTopLeft;    // 1: fragCoord origin top-left (Ghostty on macOS)
 out vec4 ghostcoatOut;
@@ -206,6 +208,7 @@ void main() {
     vec2 q = abs(gl_FragCoord.xy - half_) - (half_ - vec2(uRadius));
     float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - uRadius;  // < 0 inside
     float inside = clamp(0.5 - d, 0.0, 1.0);
+    c.rgb = mix(uBehind, c.rgb, clamp(c.a, 0.0, 1.0));  // the window over the desktop
     ghostcoatOut = vec4(mix(uBg, c.rgb, inside), 1.0);
 }
 """
@@ -220,6 +223,7 @@ class Terminal:
         self.text = ""
         self.font = QFont(family)
         self.font.setPointSizeF(TERM_FONT_PT)
+        self.opacity = 1.0  # Ghostty's background-opacity: alpha of the background
 
     def type(self, s):
         *done, last = (self.text + s).split("\n")
@@ -239,7 +243,9 @@ class Terminal:
     def render(self, w, h, dpr, cursor_on):
         """(QImage w x h, cursor rect (x, y, w, h) in px, top-left origin)."""
         img = QImage(w, h, QImage.Format.Format_RGBA8888)
-        img.fill(TERM_BG)
+        bg = QColor(TERM_BG)
+        bg.setAlphaF(self.opacity)
+        img.fill(bg)
         p = QPainter(img)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         font = QFont(self.font)
@@ -289,7 +295,8 @@ class ShaderView(QOpenGLWidget):
         self._cursor = (0, 0, 2, 16)
         self._prev_cursor = self._cursor
         self._frame = 0
-        self._dragging = False
+        self._grab = None  # press point minus logo center (logical px) while dragging
+        self.logo = (0.0, 0.0, 0.5)  # offset_x, offset_y, size: where the logo is drawn
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update)
         self.timer.start(16)
@@ -340,7 +347,8 @@ class ShaderView(QOpenGLWidget):
     def _texture(self, w, h, dpr):
         t = self.now()
         cursor_on = self.hasFocus() and (t - self.t_change < 0.8 or t % 1.2 < 0.7)
-        key = (w, h, len(self.term.history), self.term.text, cursor_on, self.top_left)
+        key = (w, h, len(self.term.history), self.term.text, cursor_on, self.top_left,
+               self.term.opacity)
         if key != self._tex_key:
             img, self._cursor = self.term.render(w, h, dpr, cursor_on)
             if not self.top_left:  # bottom-left origin: Ghostty's texture is upright for it
@@ -388,6 +396,7 @@ class ShaderView(QOpenGLWidget):
         p.setUniformValue1i("iCursorVisible", 1)
         p.setUniformValue1i("uTopLeft", 1 if self.top_left else 0)
         p.setUniformValue("uBg", QVector3D(0.0, 0.0, 0.0))
+        p.setUniformValue("uBehind", QVector3D(*BEHIND))
         p.setUniformValue1f("uRadius", self.radius * dpr)
         tex.bind(0)
         p.setUniformValue1i("iChannel0", 0)
@@ -415,18 +424,32 @@ class ShaderView(QOpenGLWidget):
             return super().keyPressEvent(e)
         self.changed()
 
+    def _logo_center(self):
+        ox, oy, _size = self.logo
+        return QPointF((0.5 + ox) * self.width(), (0.5 - oy) * self.height())
+
     def mousePressEvent(self, e):
+        """Start a drag only on the logo, and keep the point grabbed under the
+        mouse, so a click elsewhere just focuses the terminal."""
         self.setFocus()
-        self._dragging = e.button() == Qt.MouseButton.LeftButton
-        self.mouseMoveEvent(e)
+        self._grab = None
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        grab = e.position() - self._logo_center()
+        half = self.logo[2] * self.height() / 2
+        if abs(grab.x()) <= half and abs(grab.y()) <= half:
+            self._grab = grab
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def mouseMoveEvent(self, e):
-        if self._dragging:
-            pos = e.position()
-            self.dragged.emit(pos.x() / self.width(), pos.y() / self.height())
+        if self._grab is not None:
+            c = e.position() - self._grab
+            self.dragged.emit(c.x() / self.width(), c.y() / self.height())
 
     def mouseReleaseEvent(self, _e):
-        self._dragging = False
+        if self._grab is not None:
+            self._grab = None
+            self.unsetCursor()
 
     def focusInEvent(self, e):
         super().focusInEvent(e)
@@ -633,6 +656,11 @@ class Window(QMainWindow):
         super().__init__()
         self.family = family
         self.s = eng.load_settings()
+        self._synced = eng.sync_with_ghostty(self.s)
+        # Without a PNG, the logo is the one baked into the shader we save to.
+        baked = None if self.s["png_path"] else eng.read_shader(
+            Path(self.s["output"] or eng.DEFAULT_OUTPUT).expanduser())
+        self._baked = baked[1] if baked else None
         self._grid_key = self._grid = None
         self.sliders, self.checks = {}, {}
         self._themed = False
@@ -694,6 +722,9 @@ class Window(QMainWindow):
         self.apply_theme()
         QApplication.instance().applicationStateChanged.connect(self.on_app_state)
         self.update_output()
+        self.load_ghostty()
+        if self._synced:
+            self.set_status(f"loaded {self._synced.name}, the shader ghostty uses")
         self.update_logo_info()
         self.update_hint()
         self.rebuild_shader()
@@ -738,8 +769,8 @@ class Window(QMainWindow):
         self.slider("boost", "stroke", 1.0, 3.0, 0.05, "{:.2f}×".format)
         self.slider("opacity", "opacity", 0.0, 1.0, 0.01, "{:.0%}".format)
         self.slider("size", "size", 0.2, 1.0, 0.01, "{:.0%}".format)
-        self.slider("offset_x", "x", -0.5, 0.5, 0.01, "{:+.2f}".format)
-        self.slider("offset_y", "y", -0.5, 0.5, 0.01, "{:+.2f}".format)
+        self.slider("offset_x", "x", -0.5, 0.5, 0.002, "{:+.2f}".format)
+        self.slider("offset_y", "y", -0.5, 0.5, 0.002, "{:+.2f}".format)
 
         self.add(Section("background"))
         self.colors = {
@@ -756,12 +787,26 @@ class Window(QMainWindow):
         self.check("react_type_glitch", "hide pixels while typing")
         self.slider("erode_amount", "hidden", 0.0, 0.95, 0.01, "{:.0%}".format)
         self.slider("erode_move", "movement per key", 0.0, 1.0, 0.01, "{:.0%}".format)
+        self.slider("erode_release", "return", 1.0, 15.0, 0.5, "{:.1f}s".format)
         self.check("react_type_glow", "glow while typing")
         self.check("react_focus", "flicker on focus")
 
         self.add(Section("glass"))
         self.check("gloss", "reflection")
         self.slider("gloss_strength", "strength", 0.0, 0.3, 0.01, "{:.0%}".format)
+
+        self.add(Section("ghostty window"))
+        self.slider("window_opacity", "opacity", 0.0, 1.0, 0.01, "{:.0%}".format)
+        self.slider("window_blur", "blur", 0, 200, 1, "{}".format)
+        row = QWidget()
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(0, 4, 0, 0)
+        self.ghostty_cfg = dim_label()
+        lay.addWidget(self.ghostty_cfg, 1)
+        write = QPushButton("write")
+        write.clicked.connect(self.write_ghostty)
+        lay.addWidget(write)
+        self.add(row)
 
         self.add(Section("output"))
         row = QWidget()
@@ -834,6 +879,9 @@ class Window(QMainWindow):
             self.s[key] = row.color
         return self.s
 
+    def output_path(self):
+        return Path(self.s["output"] or eng.DEFAULT_OUTPUT).expanduser()
+
     def grid(self):
         s = self.s
         key = (s["png_path"], s["grid"], s["boost"])
@@ -844,6 +892,8 @@ class Window(QMainWindow):
                     self._grid = eng.logo_grid(s["png_path"], s["grid"], s["boost"])
                 except (OSError, ValueError) as e:
                     self.set_status(f"cannot read logo: {e}", error=True)
+            else:
+                self._grid = self._baked
         return self._grid
 
     def changed(self):
@@ -853,6 +903,8 @@ class Window(QMainWindow):
         s = self.collect()
         grid = self.grid()
         self.view.top_left = bool(s["flip_y"])
+        self.term.opacity = s["window_opacity"]
+        self.view.logo = (s["offset_x"], s["offset_y"], s["size"])
         self.view.set_shader(eng.build_shader(grid if grid is not None else np.zeros((8, 8)), s))
 
     # -- events
@@ -867,6 +919,8 @@ class Window(QMainWindow):
         clamp = lambda v: min(0.5, max(-0.5, v))
         self.sliders["offset_x"].set_value(clamp(fx - 0.5))
         self.sliders["offset_y"].set_value(clamp(0.5 - fy))
+        self.view.logo = (self.sliders["offset_x"].value(), self.sliders["offset_y"].value(),
+                          self.view.logo[2])
 
     def on_app_state(self, state):
         if state == Qt.ApplicationState.ApplicationActive:
@@ -924,8 +978,9 @@ class Window(QMainWindow):
     def update_logo_info(self):
         p = self.s["png_path"]
         if not p:
-            self.logo_name.setText("no logo")
-            self.logo_size.setText("open or drop a png")
+            baked = self.grid() is not None
+            self.logo_name.setText(self.elide(self.output_path().name, 22) if baked else "no logo")
+            self.logo_size.setText("logo baked in shader" if baked else "open or drop a png")
             self.thumb.clear()
             return
         self.logo_name.setText(self.elide(Path(p).name, 22))
@@ -986,6 +1041,36 @@ class Window(QMainWindow):
     def copy_config(self):
         QApplication.clipboard().setText(self.cfg.text())
         self.set_status("config line copied")
+
+    def load_ghostty(self):
+        """Start the window sliders from what the Ghostty config holds."""
+        path = eng.ghostty_config_path()
+        try:
+            folder = "~/" + str(path.relative_to(Path.home()))
+        except ValueError:
+            folder = str(path)
+        self.ghostty_cfg.setText(self.elide(folder, 30, left=True))
+        self.ghostty_cfg.setToolTip(str(path))
+        opacity, blur = eng.read_ghostty_window(path)
+        if opacity is not None:
+            self.sliders["window_opacity"].set_value(opacity)
+        if blur is not None:
+            self.sliders["window_blur"].set_value(min(blur, 200))
+
+    def write_ghostty(self):
+        s = self.collect()
+        path = eng.ghostty_config_path()
+        out = self.output_path()
+        try:
+            eng.write_ghostty_window(path, s["window_opacity"], s["window_blur"],
+                                     out if out.is_file() else None)
+        except OSError as e:
+            QMessageBox.critical(self, "cannot write ghostty config", str(e))
+            return
+        eng.save_settings(s)
+        reload = "⌘⇧," if MAC else "ctrl+shift+,"
+        hint = "restart ghostty for opacity" if MAC else f"reload ghostty: {reload}"
+        self.set_status(f"wrote {path.name} {time.strftime('%H:%M')} · {hint}")
 
     def save_as(self):
         if self.choose_output():
