@@ -12,7 +12,7 @@ Works on macOS and Linux.
 
 ![The GhostCoat app: live preview on the left, settings on the right](screenshots/window.png)
 
-![The result in Ghostty](screenshots/ghostty.png)
+![The result in Ghostty: pixels hide and blink as you type](screenshots/ghostty.gif)
 
 ## Run
 
